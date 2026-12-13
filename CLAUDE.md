@@ -85,6 +85,11 @@ psql -U postgres -d bandung_coffeeshop -f migrations/014_drop_cafe_open_hour.sql
 # 15. cafe_last_modified view + child-table indexes (BCF-44). Additive; run
 #     before deploying the BE that reads it
 psql -U postgres -d bandung_coffeeshop -f migrations/015_cafe_last_modified.sql
+
+# 16. Instagram worker: scrape_config (key/value: the IG session + worker status,
+#     never read by the BE) and source_target.last_attempt_at. Additive; run
+#     before deploying the scraper worker and the admin that read them
+psql -U postgres -d bandung_coffeeshop -f migrations/016_scrape_config.sql
 ```
 
 Production run order for the user-reviews release: run 010 + 011 **before**
@@ -149,7 +154,7 @@ Currently, this is still in feat/test branch, not merged to main yet.
 
 PostgreSQL with two required extensions: `pg_trgm` (trigram similarity for fuzzy name search) and `postgis` (geographic coordinates). Schema in `migrations/001_init.sql`; ERD in `docs/erd.mermaid`.
 
-Key tables: `location`, `location_image`, `cafe`, `cafe_hour` (opening hours, see below), `cafe_review`, `tag`, `cafe_tag`, `cafe_price`, `rating_type_label`, `rating_category`, `cafe_rating`, `cafe_feed`, `users` (accounts keyed by `(provider, provider_sub)`; sessions are in Redis, not the DB). Collector tables (written by the scraper, reviewed in mission control): `source_target`, `source_snapshot`, `change_proposal`, `scrape_run`.
+Key tables: `location`, `location_image`, `cafe`, `cafe_hour` (opening hours, see below), `cafe_review`, `tag`, `cafe_tag`, `cafe_price`, `rating_type_label`, `rating_category`, `cafe_rating`, `cafe_feed`, `users` (accounts keyed by `(provider, provider_sub)`; sessions are in Redis, not the DB). Collector tables (written by the scraper, reviewed in mission control): `source_target`, `source_snapshot`, `change_proposal`, `scrape_run`, plus `scrape_config` (the Instagram session; never read it from the BE).
 
 Location name search uses a GIN trigram index and `similarity()` ordering — keep queries consistent with this pattern. Area/district containment uses PostGIS polygons (`ST_PointOnSurface` / `ST_Contains`).
 
