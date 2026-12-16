@@ -2,9 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/dta32/bandung-coffeeshop-be/cache"
@@ -210,8 +213,33 @@ func main() {
 		v1.GET("/sitemap", sitemapHdlr.Get)
 	}
 
-	log.Printf("starting server on :%s", cfg.AppPort)
-	if err := r.Run(":" + cfg.AppPort); err != nil {
-		log.Fatalf("server error: %v", err)
+	// Graceful shutdown: on SIGTERM (a rollout or node drain) stop accepting
+	// connections and let in-flight requests finish, then return so the defers
+	// above close redis and the db pool and flush pending spans. The drain
+	// timeout fits inside the pod's 30s grace period after its 5s preStop sleep.
+	srv := &http.Server{Addr: ":" + cfg.AppPort, Handler: r}
+	sigCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSignals()
+
+	serveErr := make(chan error, 1)
+	go func() {
+		log.Printf("starting server on :%s", cfg.AppPort)
+		serveErr <- srv.ListenAndServe()
+	}()
+
+	select {
+	case err := <-serveErr:
+		if !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("server error: %v", err)
+		}
+	case <-sigCtx.Done():
+		stopSignals() // a second signal kills the process right away
+		log.Println("shutting down: draining in-flight requests")
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(ctx); err != nil {
+			log.Printf("shutdown: %v", err)
+		}
+		log.Println("server stopped")
 	}
 }
