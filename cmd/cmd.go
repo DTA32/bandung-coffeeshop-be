@@ -2,7 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log"
+	"net/http"
+	"os/signal"
+	"syscall"
+	"time"
 
 	"github.com/dta32/bandung-coffeeshop-be/cache"
 	"github.com/dta32/bandung-coffeeshop-be/config"
@@ -10,11 +16,62 @@ import (
 	"github.com/dta32/bandung-coffeeshop-be/middleware"
 	"github.com/dta32/bandung-coffeeshop-be/repository"
 	"github.com/dta32/bandung-coffeeshop-be/service"
+	"github.com/exaring/otelpgx"
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/joho/godotenv"
+	"go.opentelemetry.io/contrib/instrumentation/github.com/gin-gonic/gin/otelgin"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/sdk/resource"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
+	"go.opentelemetry.io/otel/trace"
 )
+
+const serviceName = "bandung-coffeeshop-be"
+
+// setupTracing installs the global tracer provider that otelgin, otelpgx and
+// redisotel report to, exporting spans over OTLP/HTTP to
+// OTEL_EXPORTER_OTLP_ENDPOINT. OTEL_SERVICE_NAME / OTEL_RESOURCE_ATTRIBUTES
+// override the resource. The W3C propagator continues the FE's traceparent.
+func setupTracing(ctx context.Context) (func(context.Context) error, error) {
+	exporter, err := otlptracehttp.New(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("otlp exporter: %w", err)
+	}
+	res, err := resource.New(ctx,
+		resource.WithAttributes(semconv.ServiceName(serviceName)),
+		resource.WithFromEnv(),
+		resource.WithTelemetrySDK(),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("resource: %w", err)
+	}
+	tp := sdktrace.NewTracerProvider(
+		sdktrace.WithBatcher(exporter),
+		sdktrace.WithResource(res),
+	)
+	otel.SetTracerProvider(tp)
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+	return tp.Shutdown, nil
+}
+
+// accessLog is gin's default access log line plus the request's trace id, so a
+// log line in Loki links to its trace in Tempo. Registered after otelgin, which
+// puts the span on the request context.
+func accessLog(p gin.LogFormatterParams) string {
+	traceID := ""
+	if sc := trace.SpanContextFromContext(p.Request.Context()); sc.HasTraceID() {
+		traceID = " trace_id=" + sc.TraceID().String()
+	}
+	return fmt.Sprintf("[GIN] %v | %3d | %13v | %15s | %-7s %#v%s\n%s",
+		p.TimeStamp.Format("2006/01/02 - 15:04:05"),
+		p.StatusCode, p.Latency, p.ClientIP, p.Method, p.Path, traceID, p.ErrorMessage,
+	)
+}
 
 func main() {
 	if err := godotenv.Load(); err != nil {
@@ -29,7 +86,27 @@ func main() {
 	corsConfig.AllowHeaders = []string{"Origin", "Content-Length", "Content-Type", "Authorization"}
 	corsConfig.AllowMethods = []string{"GET", "POST", "PUT", "DELETE"}
 
-	pool, err := pgxpool.New(context.Background(), cfg.DSN())
+	if cfg.TracingEnabled() {
+		shutdown, err := setupTracing(context.Background())
+		if err != nil {
+			log.Printf("tracing disabled: %v", err)
+		} else {
+			defer func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_ = shutdown(ctx)
+			}()
+			log.Println("tracing enabled")
+		}
+	}
+
+	poolCfg, err := pgxpool.ParseConfig(cfg.DSN())
+	if err != nil {
+		log.Fatalf("invalid db config: %v", err)
+	}
+	// One span per query under the request's span; pool acquires are left out.
+	poolCfg.ConnConfig.Tracer = otelpgx.NewTracer(otelpgx.WithTrimSQLInSpanName(), otelpgx.WithDisableAcquireTracer())
+	pool, err := pgxpool.NewWithConfig(context.Background(), poolCfg)
 	if err != nil {
 		log.Fatalf("failed to create db pool: %v", err)
 	}
@@ -99,8 +176,15 @@ func main() {
 	authSvc := service.NewAuthService(userRepo, sessionRepo, googleRepo)
 	authHdlr := handler.NewAuthHandler(authSvc, cfg.PublicBaseURL, cfg.CookieSecure)
 
-	r := gin.Default()
-	r.Use(cors.New(corsConfig))
+	r := gin.New()
+	r.Use(
+		gin.Recovery(),
+		otelgin.Middleware(serviceName, otelgin.WithFilter(func(req *http.Request) bool {
+			return req.URL.Path != "/health"
+		})),
+		gin.LoggerWithFormatter(accessLog),
+		cors.New(corsConfig),
+	)
 	r.GET("/health", handler.Health)
 
 	v1 := r.Group("/v1")
@@ -129,8 +213,33 @@ func main() {
 		v1.GET("/sitemap", sitemapHdlr.Get)
 	}
 
-	log.Printf("starting server on :%s", cfg.AppPort)
-	if err := r.Run(":" + cfg.AppPort); err != nil {
-		log.Fatalf("server error: %v", err)
+	// Graceful shutdown: on SIGTERM (a rollout or node drain) stop accepting
+	// connections and let in-flight requests finish, then return so the defers
+	// above close redis and the db pool and flush pending spans. The drain
+	// timeout fits inside the pod's 30s grace period after its 5s preStop sleep.
+	srv := &http.Server{Addr: ":" + cfg.AppPort, Handler: r}
+	sigCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSignals()
+
+	serveErr := make(chan error, 1)
+	go func() {
+		log.Printf("starting server on :%s", cfg.AppPort)
+		serveErr <- srv.ListenAndServe()
+	}()
+
+	select {
+	case err := <-serveErr:
+		if !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("server error: %v", err)
+		}
+	case <-sigCtx.Done():
+		stopSignals() // a second signal kills the process right away
+		log.Println("shutting down: draining in-flight requests")
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(ctx); err != nil {
+			log.Printf("shutdown: %v", err)
+		}
+		log.Println("server stopped")
 	}
 }
