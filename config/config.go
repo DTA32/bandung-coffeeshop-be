@@ -30,6 +30,10 @@ type Config struct {
 	AuthCallbackURL    string
 	AllowedOrigins     []string
 	CookieSecure       bool
+
+	// OTLPEndpoint is OTEL_EXPORTER_OTLP_ENDPOINT. Empty disables tracing; the
+	// exporter reads the rest of its OTEL_* settings from the environment itself.
+	OTLPEndpoint string
 }
 
 func Load() *Config {
@@ -81,6 +85,8 @@ func Load() *Config {
 		AuthCallbackURL:    callbackURL,
 		AllowedOrigins:     allowedOrigins,
 		CookieSecure:       cookieSecure,
+
+		OTLPEndpoint: os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"),
 	}
 }
 
@@ -93,6 +99,10 @@ func (c *Config) DSN() string {
 
 func (c *Config) RedisAddr() string {
 	return net.JoinHostPort(c.RedisHost, c.RedisPort)
+}
+
+func (c *Config) TracingEnabled() bool {
+	return c.OTLPEndpoint != ""
 }
 
 func (c *Config) GoogleAuthEnabled() bool {

@@ -3,8 +3,10 @@ package cache
 import (
 	"context"
 	"errors"
+	"log"
 	"time"
 
+	"github.com/redis/go-redis/extra/redisotel/v9"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -17,7 +19,13 @@ type Redis struct {
 }
 
 func NewRedis(addr string, db int) *Redis {
-	return &Redis{rdb: redis.NewClient(&redis.Options{Addr: addr, DB: db})}
+	rdb := redis.NewClient(&redis.Options{Addr: addr, DB: db})
+	// One span per command (and per pipeline), under the request's span. Uses the
+	// global tracer provider, so it is a no-op when tracing is off.
+	if err := redisotel.InstrumentTracing(rdb); err != nil {
+		log.Printf("redis tracing disabled: %v", err)
+	}
+	return &Redis{rdb: rdb}
 }
 
 func (r *Redis) Ping(ctx context.Context) error {
